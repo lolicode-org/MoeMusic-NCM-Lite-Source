@@ -215,6 +215,8 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
 
     override val id: String = SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.moemusic.ncmlite")
+    override val supportsAutoplay: Boolean
+        get() = state.config.playlistId.isNotBlank() || state.config.addTrackIds.isNotEmpty()
 
     fun update(client: NeteaseClient, config: NCMConfig) {
         state = RuntimeState(client, config)

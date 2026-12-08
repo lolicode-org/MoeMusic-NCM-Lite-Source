@@ -197,6 +197,13 @@ class NCMSourceTest {
             assertFalse(ApiResult.Error.Business(403, "auth").isRateLimit())
         }
     }
+
+    @Test
+    fun `reports supportsAutoplay from configured playlist or addTrackIds`() {
+        assertFalse(NCMSource(NeteaseClient(), NCMConfig()).supportsAutoplay)
+        assertTrue(NCMSource(NeteaseClient(), NCMConfig(playlistId = "12345")).supportsAutoplay)
+        assertTrue(NCMSource(NeteaseClient(), NCMConfig(addTrackIds = listOf("100"))).supportsAutoplay)
+    }
 }
 
 class NCMPluginConfigTest {
