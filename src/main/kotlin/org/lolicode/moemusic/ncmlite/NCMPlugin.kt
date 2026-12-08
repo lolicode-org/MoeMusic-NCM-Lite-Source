@@ -52,8 +52,8 @@ object NCMPlugin : Plugin {
             updater = { config, value -> config.copy(maxSoundQuality = value) },
         )
     }
-    override val version: String = "1.3.0"
-    override val supportedApiVersions: String = ">=2.2.0 <3.0.0"
+    override val version: String = "1.4.0"
+    override val supportedApiVersions: String = ">=2.4.0 <3.0.0"
 
     // -------------------------------------------------------------------------
     // MoeMusic Plugin lifecycle

@@ -359,7 +359,12 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
                             ?: LocalizedText.key("error.moemusic.ncmlite.resolve.no_stream_url")
                     )
                 }
-                PlaybackResolution(PlaybackResource(url)) {
+                val expiresAt = urlInfo.expi?.takeIf { it > 0L }?.let { seconds ->
+                    System.currentTimeMillis() + seconds * 1_000L
+                }
+                PlaybackResolution(PlaybackResource(url) {
+                    expiresAtEpochMs = expiresAt
+                }) {
                     urlInfo.gain.takeIf { it != null && it != 0.0f }?.also { gain ->
                         trackPatch = ResolvedTrackPatch {
                             loudness = LoudnessInfo {
@@ -550,7 +555,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         is ApiResult.Error.Parse -> LocalizedText.key("error.moemusic.ncmlite.bad_response")
         is ApiResult.Error.Business -> when {
             error.code in setOf(301, 302, 401, 403) -> LocalizedText.key("error.moemusic.source.auth")
-            error.code == 429 -> LocalizedText.key("error.moemusic.source.rate_limit")
+            error.code in setOf(429, -460, -462) -> LocalizedText.key("error.moemusic.source.rate_limit")
             else -> LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code)
         }
     }
@@ -564,7 +569,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         is ApiResult.Error.Parse -> SourceException(LocalizedText.key("error.moemusic.ncmlite.bad_response"), error.cause)
         is ApiResult.Error.Business -> when {
             error.code in setOf(301, 302, 401, 403) -> SourceAuthException()
-            error.code == 429 -> SourceRateLimitException()
+            error.code in setOf(429, -460, -462) -> SourceRateLimitException()
             else -> SourceException(LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code))
         }
     }
@@ -576,7 +581,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
             else -> false
         }
         is ApiResult.Error.Parse -> false
-        is ApiResult.Error.Business -> code == 429 || code >= 500
+        is ApiResult.Error.Business -> code >= 500
     }
 
     private suspend fun <A, T> callUpstream(
