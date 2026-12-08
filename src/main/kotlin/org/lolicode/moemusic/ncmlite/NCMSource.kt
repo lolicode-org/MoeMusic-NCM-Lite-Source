@@ -360,7 +360,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
                     )
                 }
                 val expiresAt = urlInfo.expi?.takeIf { it > 0L }?.let { seconds ->
-                    System.currentTimeMillis() + seconds * 1_000L
+                    runCatching { Math.addExact(System.currentTimeMillis(), Math.multiplyExact(seconds, 1_000L)) }.getOrNull()
                 }
                 PlaybackResolution(PlaybackResource(url) {
                     expiresAtEpochMs = expiresAt
@@ -474,6 +474,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         val trackIds = when (val result = callUpstream("get playlist tracks", state.client::getPlaylistTracks, config.playlistId)) {
             is ApiResult.Success -> result.data.trackIds?.mapNotNull { it.id } ?: emptyList()
             is ApiResult.Error -> {
+                if (result.isRateLimit()) throw apiErrorToException(result)
                 logger.warn("NCM getPlaylistTracks failed: {}", result.message)
                 return emptyList()
             }
@@ -492,6 +493,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
                     tracksById.putIfAbsent(songId, track)
                 }
                 is ApiResult.Error -> {
+                    if (result.isRateLimit()) throw apiErrorToException(result)
                     logger.warn("NCM getSongDetail batch failed: {}", result.message)
                 }
             }
@@ -545,6 +547,9 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         return result
     }
 
+    internal fun ApiResult.Error.isRateLimit(): Boolean =
+        this is ApiResult.Error.Business && code in setOf(429, -460, -462)
+
     private fun apiErrorToText(error: ApiResult.Error): LocalizedText = when (error) {
         is ApiResult.Error.Transport -> when (error.cause) {
             is HttpTimeoutException, is InterruptedIOException -> LocalizedText.key("error.moemusic.source.timeout")
@@ -555,7 +560,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         is ApiResult.Error.Parse -> LocalizedText.key("error.moemusic.ncmlite.bad_response")
         is ApiResult.Error.Business -> when {
             error.code in setOf(301, 302, 401, 403) -> LocalizedText.key("error.moemusic.source.auth")
-            error.code in setOf(429, -460, -462) -> LocalizedText.key("error.moemusic.source.rate_limit")
+            error.isRateLimit() -> LocalizedText.key("error.moemusic.source.rate_limit")
             else -> LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code)
         }
     }
@@ -569,7 +574,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         is ApiResult.Error.Parse -> SourceException(LocalizedText.key("error.moemusic.ncmlite.bad_response"), error.cause)
         is ApiResult.Error.Business -> when {
             error.code in setOf(301, 302, 401, 403) -> SourceAuthException()
-            error.code in setOf(429, -460, -462) -> SourceRateLimitException()
+            error.isRateLimit() -> SourceRateLimitException()
             else -> SourceException(LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code))
         }
     }

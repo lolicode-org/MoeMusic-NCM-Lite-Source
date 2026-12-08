@@ -9,6 +9,7 @@ import org.lolicode.moemusic.api.model.TrackInfo
 import org.lolicode.moemusic.api.model.toArtistInfos
 import org.lolicode.ncmapilitekt.NeteaseClient
 import org.lolicode.ncmapilitekt.model.Album
+import org.lolicode.ncmapilitekt.model.ApiResult
 import org.lolicode.ncmapilitekt.model.Artist
 import org.lolicode.ncmapilitekt.model.DjChannel
 import org.lolicode.ncmapilitekt.model.DjProgram
@@ -16,6 +17,7 @@ import org.lolicode.ncmapilitekt.model.Song
 import org.lolicode.ncmapilitekt.model.UserInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -183,6 +185,17 @@ class NCMSourceTest {
 
         assertNull(missingSong)
         assertNull(missingSongId)
+    }
+
+    @Test
+    fun `classifies NCM rate limit business codes`() {
+        with(source) {
+            assertTrue(ApiResult.Error.Business(429, "too many").isRateLimit())
+            assertTrue(ApiResult.Error.Business(-460, "cheating").isRateLimit())
+            assertTrue(ApiResult.Error.Business(-462, "risk").isRateLimit())
+            assertFalse(ApiResult.Error.Business(500, "server").isRateLimit())
+            assertFalse(ApiResult.Error.Business(403, "auth").isRateLimit())
+        }
     }
 }
 
