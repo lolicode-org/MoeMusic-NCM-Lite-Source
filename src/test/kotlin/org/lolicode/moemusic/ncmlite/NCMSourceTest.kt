@@ -5,6 +5,7 @@ import org.lolicode.moemusic.api.IdentifierResolutionResult
 import org.lolicode.moemusic.api.LocalizedText
 import org.lolicode.moemusic.api.SourceFormatException
 import org.lolicode.moemusic.api.UserResult
+import org.lolicode.moemusic.api.model.SearchQuery
 import org.lolicode.moemusic.api.model.TrackInfo
 import org.lolicode.moemusic.api.model.toArtistInfos
 import org.lolicode.ncmapilitekt.NeteaseClient
@@ -297,6 +298,10 @@ class NCMSourceTest {
             testSource.resolveIdentifier("https://music.163.com/djradio?id=88", null)
         )
         assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), channelRes.message)
+
+        gateway.searchSongsHandler = { _, _, _ -> ApiResult.Error.Business(405, "frequent action") }
+        val searchRes = assertIs<UserResult.Error>(testSource.search(SearchQuery("test"), null))
+        assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), searchRes.message)
     }
 
     private class FakeGateway : NCMGateway {

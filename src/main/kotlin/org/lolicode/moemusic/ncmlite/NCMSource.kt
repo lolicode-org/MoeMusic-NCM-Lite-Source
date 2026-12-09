@@ -236,8 +236,8 @@ class NCMSource internal constructor(
         private const val SONG_DETAIL_BATCH_SIZE = 500
         private const val UPSTREAM_RETRY_ATTEMPTS = 3
         private const val UPSTREAM_RETRY_DELAY_MS = 250L
-        // 429: HTTP Too Many Requests; -460: Netease anti-bot / cheating throttle; -462: risk control rate limit
-        private val RATE_LIMIT_CODES = setOf(429, -460, -462)
+        // 429: HTTP Too Many Requests; 405: Netease frequent-action throttle; -460/-462: anti-bot / risk control
+        private val RATE_LIMIT_CODES = setOf(429, 405, -460, -462)
         private val AUTH_ERROR_CODES = setOf(301, 302, 401, 403)
         private val logger = LoggerFactory.getLogger(NCMSource::class.java)
 
