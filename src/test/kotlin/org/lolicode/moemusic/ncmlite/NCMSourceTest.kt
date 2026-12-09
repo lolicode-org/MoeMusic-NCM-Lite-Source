@@ -8,12 +8,18 @@ import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.model.TrackInfo
 import org.lolicode.moemusic.api.model.toArtistInfos
 import org.lolicode.ncmapilitekt.NeteaseClient
+import org.lolicode.ncmapilitekt.api.NeteaseUrlResult
 import org.lolicode.ncmapilitekt.model.Album
 import org.lolicode.ncmapilitekt.model.ApiResult
 import org.lolicode.ncmapilitekt.model.Artist
 import org.lolicode.ncmapilitekt.model.DjChannel
 import org.lolicode.ncmapilitekt.model.DjProgram
+import org.lolicode.ncmapilitekt.model.Playlist
+import org.lolicode.ncmapilitekt.model.SearchResult as ApiSearchResult
 import org.lolicode.ncmapilitekt.model.Song
+import org.lolicode.ncmapilitekt.model.SongLevel
+import org.lolicode.ncmapilitekt.model.SongLyric
+import org.lolicode.ncmapilitekt.model.SongUrl
 import org.lolicode.ncmapilitekt.model.UserInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -201,8 +207,133 @@ class NCMSourceTest {
     @Test
     fun `reports supportsAutoplay from configured playlist or addTrackIds`() {
         assertFalse(NCMSource(NeteaseClient(), NCMConfig()).supportsAutoplay)
+        assertFalse(NCMSource(NeteaseClient(), NCMConfig(addTrackIds = listOf("", "   ", "abc"))).supportsAutoplay)
         assertTrue(NCMSource(NeteaseClient(), NCMConfig(playlistId = "12345")).supportsAutoplay)
-        assertTrue(NCMSource(NeteaseClient(), NCMConfig(addTrackIds = listOf("100"))).supportsAutoplay)
+        assertTrue(NCMSource(NeteaseClient(), NCMConfig(addTrackIds = listOf(" 100 "))).supportsAutoplay)
+    }
+
+    @Test
+    fun `resolve computes playback expiry from expi seconds and ignores invalid values`() = runBlocking {
+        val nowMs = 1_700_000_000_000L
+        val gateway = FakeGateway()
+        val testSource = NCMSource(gateway, clockMs = { nowMs })
+        val track = TrackInfo("song:123", "Song", emptyList(), 180_000L) { sourceId = NCMSource.SOURCE_ID }
+
+        gateway.songUrlHandler = { _, _ ->
+            ApiResult.Success(listOf(SongUrl(id = "123", url = "https://cdn.example/123.mp3", expi = 1200L)))
+        }
+        assertEquals(nowMs + 1_200_000L, testSource.resolve(track).playback.expiresAtEpochMs)
+
+        gateway.songUrlHandler = { _, _ ->
+            ApiResult.Success(listOf(SongUrl(id = "123", url = "https://cdn.example/123.mp3", expi = 0L)))
+        }
+        assertNull(testSource.resolve(track).playback.expiresAtEpochMs)
+
+        gateway.songUrlHandler = { _, _ ->
+            ApiResult.Success(listOf(SongUrl(id = "123", url = "https://cdn.example/123.mp3", expi = Long.MAX_VALUE)))
+        }
+        assertNull(testSource.resolve(track).playback.expiresAtEpochMs)
+    }
+
+    @Test
+    fun `getTrackInfo surfaces lyric rate limits as error while keeping non-rate-limit failures`() = runBlocking {
+        val gateway = FakeGateway()
+        gateway.songDetailHandler = { ids -> ApiResult.Success(ids.map { Song(id = it, name = "Song $it", duration = 120_000L) }) }
+        val testSource = NCMSource(gateway)
+
+        gateway.songLyricHandler = { ApiResult.Error.Business(-460, "cheating") }
+        val rateLimited = assertIs<UserResult.Error>(testSource.getTrackInfo("song:123"))
+        assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), rateLimited.message)
+
+        gateway.songLyricHandler = { ApiResult.Error.Business(404, "not found") }
+        val fallback = assertIs<UserResult.Success<TrackInfo?>>(testSource.getTrackInfo("song:123"))
+        assertEquals("song:123", fallback.value?.id)
+        assertTrue(fallback.value?.lyricsFetched == true)
+    }
+
+    @Test
+    fun `applyOverrides filters blank addTrackIds before calling song detail`() = runBlocking {
+        val seenIds = mutableListOf<List<String>>()
+        val gateway = FakeGateway()
+        gateway.songDetailHandler = { ids ->
+            seenIds += ids
+            ApiResult.Success(ids.map { Song(id = it, name = "Song $it", duration = 120_000L) })
+        }
+        val blankOnly = NCMSource(gateway, NCMConfig(addTrackIds = listOf("", "  ", "bad")))
+        assertTrue(blankOnly.getAutoplayTracks().isEmpty())
+        assertTrue(seenIds.isEmpty())
+
+        val mixed = NCMSource(gateway, NCMConfig(addTrackIds = listOf("", " 456 ", "invalid")))
+        val tracks = mixed.getAutoplayTracks()
+        assertEquals(listOf(listOf("456")), seenIds)
+        assertEquals(listOf("song:456"), tracks.map { it.id })
+    }
+
+    @Test
+    fun `resolveIdentifier returns Blocked rate_limit for PlaylistResult and DjChannelResult`() = runBlocking {
+        val gateway = FakeGateway()
+        val testSource = NCMSource(gateway)
+
+        gateway.resolveUrlHandler = {
+            ApiResult.Success(
+                NeteaseUrlResult.PlaylistResult(
+                    Playlist(id = "99", trackIds = listOf(Playlist.TrackIdItem(id = "101")))
+                )
+            )
+        }
+        gateway.songDetailHandler = { ApiResult.Error.Business(429, "too many") }
+        val playlistRes = assertIs<IdentifierResolutionResult.Blocked>(
+            testSource.resolveIdentifier("https://music.163.com/playlist?id=99", null)
+        )
+        assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), playlistRes.message)
+
+        gateway.resolveUrlHandler = {
+            ApiResult.Success(
+                NeteaseUrlResult.DjChannelResult(DjChannel(id = "88", name = "Radio", programCount = 1))
+            )
+        }
+        gateway.djChannelProgramsHandler = { _, _, _ -> ApiResult.Error.Business(-462, "risk") }
+        val channelRes = assertIs<IdentifierResolutionResult.Blocked>(
+            testSource.resolveIdentifier("https://music.163.com/djradio?id=88", null)
+        )
+        assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), channelRes.message)
+    }
+
+    private class FakeGateway : NCMGateway {
+        var resolveUrlHandler: suspend (String) -> ApiResult<NeteaseUrlResult> = { url ->
+            ApiResult.Success(NeteaseUrlResult.Unknown(url))
+        }
+        var searchSongsHandler: suspend (String, Int, Int) -> ApiResult<ApiSearchResult<Song>> = { _, _, _ ->
+            ApiResult.Success(ApiSearchResult(emptyList(), 0))
+        }
+        var songUrlHandler: suspend (List<String>, SongLevel) -> ApiResult<List<SongUrl>> = { _, _ ->
+            ApiResult.Success(emptyList())
+        }
+        var songDetailHandler: suspend (List<String>) -> ApiResult<List<Song>> = {
+            ApiResult.Success(emptyList())
+        }
+        var djProgramDetailHandler: suspend (String) -> ApiResult<DjProgram?> = {
+            ApiResult.Success(null)
+        }
+        var songLyricHandler: suspend (String) -> ApiResult<SongLyric> = {
+            ApiResult.Success(SongLyric())
+        }
+        var playlistTracksHandler: suspend (String) -> ApiResult<Playlist> = {
+            ApiResult.Success(Playlist())
+        }
+        var djChannelProgramsHandler: suspend (String, Int, Int) -> ApiResult<List<DjProgram>> = { _, _, _ ->
+            ApiResult.Success(emptyList())
+        }
+
+        override suspend fun resolveNeteaseUrl(url: String) = resolveUrlHandler(url)
+        override suspend fun searchSongs(query: String, limit: Int, offset: Int) = searchSongsHandler(query, limit, offset)
+        override suspend fun getSongUrl(ids: List<String>, level: SongLevel) = songUrlHandler(ids, level)
+        override suspend fun getSongDetail(ids: List<String>) = songDetailHandler(ids)
+        override suspend fun getDjProgramDetail(programId: String) = djProgramDetailHandler(programId)
+        override suspend fun getSongLyric(songId: String) = songLyricHandler(songId)
+        override suspend fun getPlaylistTracks(playlistId: String) = playlistTracksHandler(playlistId)
+        override suspend fun getDjChannelPrograms(channelId: String, limit: Int, offset: Int) =
+            djChannelProgramsHandler(channelId, limit, offset)
     }
 }
 

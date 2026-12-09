@@ -7,6 +7,7 @@ import org.lolicode.moemusic.api.model.SearchResult
 import org.lolicode.ncmapilitekt.NeteaseClient
 import org.lolicode.ncmapilitekt.api.*
 import org.lolicode.ncmapilitekt.model.*
+import org.lolicode.ncmapilitekt.model.SearchResult as ApiSearchResult
 import org.slf4j.LoggerFactory
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -173,18 +174,61 @@ private fun TrackInfo.ncmSongIdOrNull(): String? =
 private fun TrackInfo.hasUsableNcmMetadata(): Boolean =
     id.isNotBlank() && title.isNotBlank()
 
+internal interface NCMGateway {
+    suspend fun resolveNeteaseUrl(url: String): ApiResult<NeteaseUrlResult>
+    suspend fun searchSongs(query: String, limit: Int, offset: Int): ApiResult<ApiSearchResult<Song>>
+    suspend fun getSongUrl(ids: List<String>, level: SongLevel): ApiResult<List<SongUrl>>
+    suspend fun getSongDetail(ids: List<String>): ApiResult<List<Song>>
+    suspend fun getDjProgramDetail(programId: String): ApiResult<DjProgram?>
+    suspend fun getSongLyric(songId: String): ApiResult<SongLyric>
+    suspend fun getPlaylistTracks(playlistId: String): ApiResult<Playlist>
+    suspend fun getDjChannelPrograms(channelId: String, limit: Int, offset: Int): ApiResult<List<DjProgram>>
+}
+
+private class ClientNCMGateway(private val client: NeteaseClient) : NCMGateway {
+    override suspend fun resolveNeteaseUrl(url: String): ApiResult<NeteaseUrlResult> =
+        client.resolveNeteaseUrl(url)
+
+    override suspend fun searchSongs(query: String, limit: Int, offset: Int): ApiResult<ApiSearchResult<Song>> =
+        client.searchSongs(query, limit = limit, offset = offset)
+
+    override suspend fun getSongUrl(ids: List<String>, level: SongLevel): ApiResult<List<SongUrl>> =
+        client.getSongUrl(ids, level)
+
+    override suspend fun getSongDetail(ids: List<String>): ApiResult<List<Song>> =
+        client.getSongDetail(ids)
+
+    override suspend fun getDjProgramDetail(programId: String): ApiResult<DjProgram?> =
+        client.getDjProgramDetail(programId)
+
+    override suspend fun getSongLyric(songId: String): ApiResult<SongLyric> =
+        client.getSongLyric(songId)
+
+    override suspend fun getPlaylistTracks(playlistId: String): ApiResult<Playlist> =
+        client.getPlaylistTracks(playlistId)
+
+    override suspend fun getDjChannelPrograms(channelId: String, limit: Int, offset: Int): ApiResult<List<DjProgram>> =
+        client.getDjChannelPrograms(channelId, limit = limit, offset = offset)
+}
+
 /**
  * MoeMusic [org.lolicode.moemusic.api.MusicSource] implementation for NCM.
  */
-class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : IdentifierResolvableMusicSource, SearchableMusicSource {
+class NCMSource internal constructor(
+    gateway: NCMGateway,
+    config: NCMConfig = NCMConfig(),
+    private val clockMs: () -> Long = System::currentTimeMillis,
+) : IdentifierResolvableMusicSource, SearchableMusicSource {
+
+    constructor(client: NeteaseClient, config: NCMConfig = NCMConfig()) : this(ClientNCMGateway(client), config)
 
     private data class RuntimeState(
-        val client: NeteaseClient,
+        val gateway: NCMGateway,
         val config: NCMConfig,
     )
 
     @Volatile
-    private var state: RuntimeState = RuntimeState(client, config)
+    private var state: RuntimeState = RuntimeState(gateway, config)
 
     companion object {
         const val SOURCE_ID = "ncmlite"
@@ -192,6 +236,9 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         private const val SONG_DETAIL_BATCH_SIZE = 500
         private const val UPSTREAM_RETRY_ATTEMPTS = 3
         private const val UPSTREAM_RETRY_DELAY_MS = 250L
+        // 429: HTTP Too Many Requests; -460: Netease anti-bot / cheating throttle; -462: risk control rate limit
+        private val RATE_LIMIT_CODES = setOf(429, -460, -462)
+        private val AUTH_ERROR_CODES = setOf(301, 302, 401, 403)
         private val logger = LoggerFactory.getLogger(NCMSource::class.java)
 
         private fun invalidSongIdMessage(): LocalizedText =
@@ -216,19 +263,22 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
     override val id: String = SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.moemusic.ncmlite")
     override val supportsAutoplay: Boolean
-        get() = state.config.playlistId.isNotBlank() || state.config.addTrackIds.isNotEmpty()
+        get() {
+            val cfg = state.config
+            return cfg.playlistId.isNotBlank() || cfg.addTrackIds.any { parseNcmNumericId(it.trim()) != null }
+        }
 
     fun update(client: NeteaseClient, config: NCMConfig) {
-        state = RuntimeState(client, config)
+        state = RuntimeState(ClientNCMGateway(client), config)
     }
 
     override suspend fun resolveIdentifier(identifier: String, submitter: MoeMusicUser?): IdentifierResolutionResult {
         val input = identifier.trim()
         val currentState = state
-        val client = currentState.client
+        val gateway = currentState.gateway
 
         parseNcmNumericId(input)?.let { songId ->
-            return when (val result = fetchTrackInfoBySongId(client, songId)) {
+            return when (val result = fetchTrackInfoBySongId(gateway, songId)) {
                 is UserResult.Success -> result.value
                     ?.takeIf(TrackInfo::hasUsableNcmMetadata)
                     ?.let(IdentifierResolutionResult::Resolved)
@@ -238,7 +288,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         }
 
         parseNcmTrackKey(input)?.let { key ->
-            return when (val result = fetchTrackInfoByKey(client, key)) {
+            return when (val result = fetchTrackInfoByKey(gateway, key)) {
                 is UserResult.Success -> result.value?.let(IdentifierResolutionResult::Resolved)
                     ?: IdentifierResolutionResult.Blocked(
                         LocalizedText.key(
@@ -256,7 +306,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         val url = extractNeteaseUrl(input) ?: return IdentifierResolutionResult.Pass
         val directMediaUrl = isNeteaseDirectMediaUrl(url)
 
-        return when (val result = callUpstream("resolve identifier", client::resolveNeteaseUrl, url)) {
+        return when (val result = callUpstream("resolve identifier", gateway::resolveNeteaseUrl, url)) {
             is ApiResult.Success -> when (val resolved = result.data) {
                 is NeteaseUrlResult.SongResult -> {
                     val track = resolved.song.toNcmTrackInfo()
@@ -278,8 +328,12 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
                 }
                 is NeteaseUrlResult.PlaylistResult -> {
                     val trackIds = resolved.playlist.trackIds?.mapNotNull { it.id } ?: emptyList()
-                    val entries = fetchSongsByIds(currentState, trackIds)
-                        .map { it.toNcmSelectionEntry() }
+                    val entries = try {
+                        fetchSongsByIds(currentState, trackIds)
+                            .map { it.toNcmSelectionEntry() }
+                    } catch (_: SourceRateLimitException) {
+                        return IdentifierResolutionResult.Blocked(LocalizedText.key("error.moemusic.source.rate_limit"))
+                    }
                     if (entries.isEmpty()) {
                         IdentifierResolutionResult.Blocked(playlistEmptyMessage())
                     } else {
@@ -298,9 +352,13 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
                     }
                 }
                 is NeteaseUrlResult.DjChannelResult -> {
-                    val entries = fetchChannelPrograms(currentState, resolved.channel)
-                        .mapNotNull { it.toNcmTrackInfo() }
-                        .map { it.toNcmSelectionEntry() }
+                    val entries = try {
+                        fetchChannelPrograms(currentState, resolved.channel)
+                            .mapNotNull { it.toNcmTrackInfo() }
+                            .map { it.toNcmSelectionEntry() }
+                    } catch (_: SourceRateLimitException) {
+                        return IdentifierResolutionResult.Blocked(LocalizedText.key("error.moemusic.source.rate_limit"))
+                    }
                     if (entries.isEmpty()) {
                         IdentifierResolutionResult.Blocked(channelEmptyMessage())
                     } else {
@@ -316,11 +374,11 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
     }
 
     override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): UserResult<SearchResult> {
-        val client = state.client
+        val gateway = state.gateway
         return when (
             val result = callUpstream(
                 action = "search",
-                call = { text, limit, offset -> client.searchSongs(text, limit = limit, offset = offset) },
+                call = { text, limit, offset -> gateway.searchSongs(text, limit = limit, offset = offset) },
                 query.query,
                 query.limit.takeIf { it > 0 } ?: SEARCH_LIMIT,
                 query.offset,
@@ -342,10 +400,10 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
 
     override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
         val currentState = state
-        val client = currentState.client
+        val gateway = currentState.gateway
         val key = parseNcmTrackKey(track.id) ?: throw SourceFormatException()
-        val playbackSongId = resolvePlaybackSongId(client, key)
-        val result = callUpstream("resolve playback url", client::getSongUrl, listOf(playbackSongId), currentState.config.maxSoundQuality)
+        val playbackSongId = resolvePlaybackSongId(gateway, key)
+        val result = callUpstream("resolve playback url", gateway::getSongUrl, listOf(playbackSongId), currentState.config.maxSoundQuality)
 
         return when (result) {
             is ApiResult.Success -> {
@@ -362,7 +420,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
                     )
                 }
                 val expiresAt = urlInfo.expi?.takeIf { it > 0L }?.let { seconds ->
-                    runCatching { Math.addExact(System.currentTimeMillis(), Math.multiplyExact(seconds, 1_000L)) }.getOrNull()
+                    runCatching { Math.addExact(clockMs(), Math.multiplyExact(seconds, 1_000L)) }.getOrNull()
                 }
                 PlaybackResolution(PlaybackResource(url) {
                     expiresAtEpochMs = expiresAt
@@ -386,17 +444,16 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
     }
 
     override suspend fun getTrackInfo(trackId: String, submitter: MoeMusicUser?): UserResult<TrackInfo?> {
-        val client = state.client
+        val gateway = state.gateway
         val key = parseNcmTrackKey(trackId) ?: return UserResult.Error(invalidSongIdMessage())
-        return when (val result = fetchTrackInfoByKey(client, key)) {
-            is UserResult.Success -> UserResult.Success(
-                result.value?.let { track ->
-                    when (key) {
-                        is NCMTrackKey.Song -> enrichLyrics(client, key.songId, track)
-                        is NCMTrackKey.DjProgram -> track
-                    }
+        return when (val result = fetchTrackInfoByKey(gateway, key)) {
+            is UserResult.Success -> {
+                val track = result.value ?: return UserResult.Success(null)
+                when (key) {
+                    is NCMTrackKey.Song -> enrichLyrics(gateway, key.songId, track)
+                    is NCMTrackKey.DjProgram -> UserResult.Success(track)
                 }
-            )
+            }
             is UserResult.Error -> result
         }
     }
@@ -407,20 +464,20 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         return applyOverrides(currentState, base)
     }
 
-    private suspend fun fetchTrackInfoByKey(client: NeteaseClient, key: NCMTrackKey): UserResult<TrackInfo?> =
+    private suspend fun fetchTrackInfoByKey(gateway: NCMGateway, key: NCMTrackKey): UserResult<TrackInfo?> =
         when (key) {
-            is NCMTrackKey.Song -> fetchTrackInfoBySongId(client, key.songId)
-            is NCMTrackKey.DjProgram -> fetchTrackInfoByDjProgramId(client, key.programId)
+            is NCMTrackKey.Song -> fetchTrackInfoBySongId(gateway, key.songId)
+            is NCMTrackKey.DjProgram -> fetchTrackInfoByDjProgramId(gateway, key.programId)
         }
 
-    private suspend fun resolvePlaybackSongId(client: NeteaseClient, key: NCMTrackKey): String =
+    private suspend fun resolvePlaybackSongId(gateway: NCMGateway, key: NCMTrackKey): String =
         when (key) {
             is NCMTrackKey.Song -> key.songId
-            is NCMTrackKey.DjProgram -> key.mainSongId ?: fetchMainSongIdByDjProgramId(client, key.programId)
+            is NCMTrackKey.DjProgram -> key.mainSongId ?: fetchMainSongIdByDjProgramId(gateway, key.programId)
         }
 
-    private suspend fun fetchMainSongIdByDjProgramId(client: NeteaseClient, programId: String): String =
-        when (val result = callUpstream("get dj program detail", client::getDjProgramDetail, programId)) {
+    private suspend fun fetchMainSongIdByDjProgramId(gateway: NCMGateway, programId: String): String =
+        when (val result = callUpstream("get dj program detail", gateway::getDjProgramDetail, programId)) {
             is ApiResult.Success -> result.data
                 ?.mainSong
                 ?.id
@@ -429,8 +486,8 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
             is ApiResult.Error -> throw apiErrorToException(result)
         }
 
-    private suspend fun fetchTrackInfoBySongId(client: NeteaseClient, songId: String): UserResult<TrackInfo?> =
-        when (val result = callUpstream("get song detail", client::getSongDetail, listOf(songId))) {
+    private suspend fun fetchTrackInfoBySongId(gateway: NCMGateway, songId: String): UserResult<TrackInfo?> =
+        when (val result = callUpstream("get song detail", gateway::getSongDetail, listOf(songId))) {
             is ApiResult.Success -> {
                 val track = result.data.firstOrNull()?.toNcmTrackInfo()?.takeIf { it.id.isNotBlank() }
                 UserResult.Success(track)
@@ -441,8 +498,8 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
             }
         }
 
-    private suspend fun fetchTrackInfoByDjProgramId(client: NeteaseClient, programId: String): UserResult<TrackInfo?> =
-        when (val result = callUpstream("get dj program detail", client::getDjProgramDetail, programId)) {
+    private suspend fun fetchTrackInfoByDjProgramId(gateway: NCMGateway, programId: String): UserResult<TrackInfo?> =
+        when (val result = callUpstream("get dj program detail", gateway::getDjProgramDetail, programId)) {
             is ApiResult.Success -> result.data
                 ?.toNcmTrackInfo()
                 ?.let { UserResult.Success(it) }
@@ -453,17 +510,22 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
             }
         }
 
-    private suspend fun enrichLyrics(client: NeteaseClient, songId: String, track: TrackInfo): TrackInfo {
-        return when (val result = callUpstream("get song lyric", client::getSongLyric, songId)) {
-            is ApiResult.Success -> track.copy {
-                lyricLrc = result.data.lrc?.lyric?.takeIf { it.isNotBlank() }
-                secondaryLyricLrc = result.data.tlyric?.lyric?.takeIf { it.isNotBlank() }
-                    ?: result.data.romalrc?.lyric?.takeIf { it.isNotBlank() }
-                lyricsFetched = true
-            }
+    private suspend fun enrichLyrics(gateway: NCMGateway, songId: String, track: TrackInfo): UserResult<TrackInfo> {
+        return when (val result = callUpstream("get song lyric", gateway::getSongLyric, songId)) {
+            is ApiResult.Success -> UserResult.Success(
+                track.copy {
+                    lyricLrc = result.data.lrc?.lyric?.takeIf { it.isNotBlank() }
+                    secondaryLyricLrc = result.data.tlyric?.lyric?.takeIf { it.isNotBlank() }
+                        ?: result.data.romalrc?.lyric?.takeIf { it.isNotBlank() }
+                    lyricsFetched = true
+                }
+            )
             is ApiResult.Error -> {
+                if (result.isRateLimit()) {
+                    return UserResult.Error(apiErrorToText(result))
+                }
                 logger.warn("NCM getSongLyric failed for {}: {}", songId, result.message)
-                track.copy { lyricsFetched = true }
+                UserResult.Success(track.copy { lyricsFetched = true })
             }
         }
     }
@@ -473,7 +535,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         if (config.playlistId.isBlank()) {
             return emptyList()
         }
-        val trackIds = when (val result = callUpstream("get playlist tracks", state.client::getPlaylistTracks, config.playlistId)) {
+        val trackIds = when (val result = callUpstream("get playlist tracks", state.gateway::getPlaylistTracks, config.playlistId)) {
             is ApiResult.Success -> result.data.trackIds?.mapNotNull { it.id } ?: emptyList()
             is ApiResult.Error -> {
                 if (result.isRateLimit()) throw apiErrorToException(result)
@@ -488,7 +550,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         if (ids.isEmpty()) return emptyList()
         val tracksById = LinkedHashMap<String, TrackInfo>()
         ids.chunked(SONG_DETAIL_BATCH_SIZE).forEach { chunk ->
-            when (val result = callUpstream("get song detail batch", state.client::getSongDetail, chunk)) {
+            when (val result = callUpstream("get song detail batch", state.gateway::getSongDetail, chunk)) {
                 is ApiResult.Success -> result.data.forEach { song ->
                     val songId = parseNcmNumericId(song.id.orEmpty()) ?: return@forEach
                     val track = song.toNcmTrackInfo().takeIf { it.id.isNotBlank() } ?: return@forEach
@@ -513,7 +575,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         while (expectedCount == 0 || programs.size < expectedCount) {
             when (val result = callUpstream(
                 action = "get dj channel programs",
-                call = { id, limit, pageOffset -> state.client.getDjChannelPrograms(id, limit = limit, offset = pageOffset) },
+                call = { id, limit, pageOffset -> state.gateway.getDjChannelPrograms(id, limit = limit, offset = pageOffset) },
                 channelId,
                 pageSize,
                 offset,
@@ -526,6 +588,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
                     offset += page.size
                 }
                 is ApiResult.Error -> {
+                    if (result.isRateLimit()) throw apiErrorToException(result)
                     logger.warn("NCM getDjChannelPrograms failed for {}: {}", channelId, result.message)
                     return emptyList()
                 }
@@ -537,11 +600,12 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
 
     private suspend fun applyOverrides(state: RuntimeState, tracks: List<TrackInfo>): List<TrackInfo> {
         val config = state.config
-        val removeSet = config.removeTrackIds.toSet()
+        val removeSet = config.removeTrackIds.mapNotNull { parseNcmNumericId(it.trim()) }.toSet()
         val result = tracks.filterNot { it.ncmSongIdOrNull() in removeSet }.toMutableList()
 
-        if (config.addTrackIds.isNotEmpty()) {
-            val addTracks = fetchSongsByIds(state, config.addTrackIds)
+        val addIds = config.addTrackIds.mapNotNull { parseNcmNumericId(it.trim()) }
+        if (addIds.isNotEmpty()) {
+            val addTracks = fetchSongsByIds(state, addIds)
             val existingSongIds = result.mapNotNullTo(HashSet()) { it.ncmSongIdOrNull() }
             result.addAll(addTracks.filterNot { it.ncmSongIdOrNull() in existingSongIds })
         }
@@ -550,7 +614,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
     }
 
     internal fun ApiResult.Error.isRateLimit(): Boolean =
-        this is ApiResult.Error.Business && code in setOf(429, -460, -462)
+        this is ApiResult.Error.Business && code in RATE_LIMIT_CODES
 
     private fun apiErrorToText(error: ApiResult.Error): LocalizedText = when (error) {
         is ApiResult.Error.Transport -> when (error.cause) {
@@ -561,7 +625,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         }
         is ApiResult.Error.Parse -> LocalizedText.key("error.moemusic.ncmlite.bad_response")
         is ApiResult.Error.Business -> when {
-            error.code in setOf(301, 302, 401, 403) -> LocalizedText.key("error.moemusic.source.auth")
+            error.code in AUTH_ERROR_CODES -> LocalizedText.key("error.moemusic.source.auth")
             error.isRateLimit() -> LocalizedText.key("error.moemusic.source.rate_limit")
             else -> LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code)
         }
@@ -575,7 +639,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
         }
         is ApiResult.Error.Parse -> SourceException(LocalizedText.key("error.moemusic.ncmlite.bad_response"), error.cause)
         is ApiResult.Error.Business -> when {
-            error.code in setOf(301, 302, 401, 403) -> SourceAuthException()
+            error.code in AUTH_ERROR_CODES -> SourceAuthException()
             error.isRateLimit() -> SourceRateLimitException()
             else -> SourceException(LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code))
         }
@@ -588,7 +652,7 @@ class NCMSource(client: NeteaseClient, config: NCMConfig = NCMConfig()) : Identi
             else -> false
         }
         is ApiResult.Error.Parse -> false
-        is ApiResult.Error.Business -> code >= 500
+        is ApiResult.Error.Business -> code in 500..599
     }
 
     private suspend fun <A, T> callUpstream(
