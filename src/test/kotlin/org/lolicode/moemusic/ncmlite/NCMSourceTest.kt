@@ -239,18 +239,21 @@ class NCMSourceTest {
     }
 
     @Test
-    fun `getTrackInfo surfaces lyric rate limits as error while keeping non-rate-limit failures`() = runBlocking {
+    fun `getTrackInfo degrades gracefully on lyric failures including rate limits`() = runBlocking {
         val gateway = FakeGateway()
         gateway.songDetailHandler = { ids -> ApiResult.Success(ids.map { Song(id = it, name = "Song $it", duration = 120_000L) }) }
         val testSource = NCMSource(gateway)
 
         gateway.songLyricHandler = { ApiResult.Error.Business(-460, "cheating") }
-        val rateLimited = assertIs<UserResult.Error>(testSource.getTrackInfo("song:123"))
-        assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), rateLimited.message)
+        val rateLimited = assertIs<UserResult.Success<TrackInfo?>>(testSource.getTrackInfo("song:123"))
+        assertEquals("song:123", rateLimited.value?.id)
+        assertNull(rateLimited.value?.lyricLrc)
+        assertTrue(rateLimited.value?.lyricsFetched == true)
 
         gateway.songLyricHandler = { ApiResult.Error.Business(404, "not found") }
         val fallback = assertIs<UserResult.Success<TrackInfo?>>(testSource.getTrackInfo("song:123"))
         assertEquals("song:123", fallback.value?.id)
+        assertNull(fallback.value?.lyricLrc)
         assertTrue(fallback.value?.lyricsFetched == true)
     }
 

@@ -525,10 +525,9 @@ class NCMSource internal constructor(
                 }
             )
             is ApiResult.Error -> {
+                // Lyrics are optional: log the exact upstream error (including rate-limit / risk-control
+                // codes such as -460) and degrade gracefully instead of failing submission or playback.
                 logger.warn("{}", formatApiError("getSongLyric(songId=$songId)", result))
-                if (result.isRateLimit()) {
-                    return UserResult.Error(apiErrorToText(result))
-                }
                 UserResult.Success(track.copy { lyricsFetched = true })
             }
         }
