@@ -331,7 +331,8 @@ class NCMSource internal constructor(
                     val entries = try {
                         fetchSongsByIds(currentState, trackIds)
                             .map { it.toNcmSelectionEntry() }
-                    } catch (_: SourceRateLimitException) {
+                    } catch (e: SourceRateLimitException) {
+                        logger.warn("NCM resolveIdentifier(playlist) rate-limited: {}", e.cause?.message ?: e.message)
                         return IdentifierResolutionResult.Blocked(LocalizedText.key("error.moemusic.source.rate_limit"))
                     }
                     if (entries.isEmpty()) {
@@ -356,7 +357,8 @@ class NCMSource internal constructor(
                         fetchChannelPrograms(currentState, resolved.channel)
                             .mapNotNull { it.toNcmTrackInfo() }
                             .map { it.toNcmSelectionEntry() }
-                    } catch (_: SourceRateLimitException) {
+                    } catch (e: SourceRateLimitException) {
+                        logger.warn("NCM resolveIdentifier(djChannel) rate-limited: {}", e.cause?.message ?: e.message)
                         return IdentifierResolutionResult.Blocked(LocalizedText.key("error.moemusic.source.rate_limit"))
                     }
                     if (entries.isEmpty()) {
@@ -368,8 +370,10 @@ class NCMSource internal constructor(
                 is NeteaseUrlResult.Unknown ->
                     if (directMediaUrl) IdentifierResolutionResult.Pass else IdentifierResolutionResult.Blocked(unsupportedLinkMessage())
             }
-            is ApiResult.Error ->
+            is ApiResult.Error -> {
+                logger.warn("{}", formatApiError("resolveIdentifier($url)", result))
                 if (directMediaUrl) IdentifierResolutionResult.Pass else IdentifierResolutionResult.Blocked(apiErrorToText(result))
+            }
         }
     }
 
@@ -392,7 +396,7 @@ class NCMSource internal constructor(
                 )
             )
             is ApiResult.Error -> {
-                logger.warn("NCM search failed: {}", result.message)
+                logger.warn("{}", formatApiError("search(query='${query.query}')", result))
                 UserResult.Error(apiErrorToText(result))
             }
         }
@@ -439,7 +443,7 @@ class NCMSource internal constructor(
                     }
                 }
             }
-            is ApiResult.Error -> throw apiErrorToException(result)
+            is ApiResult.Error -> throw apiErrorToException("getSongUrl(songId=$playbackSongId)", result)
         }
     }
 
@@ -483,7 +487,7 @@ class NCMSource internal constructor(
                 ?.id
                 ?.let(::parseNcmNumericId)
                 ?: throw TrackUnavailableException(programMissingSongMessage())
-            is ApiResult.Error -> throw apiErrorToException(result)
+            is ApiResult.Error -> throw apiErrorToException("getDjProgramDetail(programId=$programId)", result)
         }
 
     private suspend fun fetchTrackInfoBySongId(gateway: NCMGateway, songId: String): UserResult<TrackInfo?> =
@@ -493,7 +497,7 @@ class NCMSource internal constructor(
                 UserResult.Success(track)
             }
             is ApiResult.Error -> {
-                logger.warn("NCM getSongDetail failed for {}: {}", songId, result.message)
+                logger.warn("{}", formatApiError("getSongDetail(songId=$songId)", result))
                 UserResult.Error(apiErrorToText(result))
             }
         }
@@ -505,7 +509,7 @@ class NCMSource internal constructor(
                 ?.let { UserResult.Success(it) }
                 ?: UserResult.Success(null)
             is ApiResult.Error -> {
-                logger.warn("NCM getDjProgram failed for {}: {}", programId, result.message)
+                logger.warn("{}", formatApiError("getDjProgramDetail(programId=$programId)", result))
                 UserResult.Error(apiErrorToText(result))
             }
         }
@@ -521,10 +525,10 @@ class NCMSource internal constructor(
                 }
             )
             is ApiResult.Error -> {
+                logger.warn("{}", formatApiError("getSongLyric(songId=$songId)", result))
                 if (result.isRateLimit()) {
                     return UserResult.Error(apiErrorToText(result))
                 }
-                logger.warn("NCM getSongLyric failed for {}: {}", songId, result.message)
                 UserResult.Success(track.copy { lyricsFetched = true })
             }
         }
@@ -538,8 +542,8 @@ class NCMSource internal constructor(
         val trackIds = when (val result = callUpstream("get playlist tracks", state.gateway::getPlaylistTracks, config.playlistId)) {
             is ApiResult.Success -> result.data.trackIds?.mapNotNull { it.id } ?: emptyList()
             is ApiResult.Error -> {
-                if (result.isRateLimit()) throw apiErrorToException(result)
-                logger.warn("NCM getPlaylistTracks failed: {}", result.message)
+                if (result.isRateLimit()) throw apiErrorToException("getPlaylistTracks(playlistId=${config.playlistId})", result)
+                logger.warn("{}", formatApiError("getPlaylistTracks(playlistId=${config.playlistId})", result))
                 return emptyList()
             }
         }
@@ -557,8 +561,8 @@ class NCMSource internal constructor(
                     tracksById.putIfAbsent(songId, track)
                 }
                 is ApiResult.Error -> {
-                    if (result.isRateLimit()) throw apiErrorToException(result)
-                    logger.warn("NCM getSongDetail batch failed: {}", result.message)
+                    if (result.isRateLimit()) throw apiErrorToException("getSongDetail(batchSize=${chunk.size})", result)
+                    logger.warn("{}", formatApiError("getSongDetail(batchSize=${chunk.size})", result))
                 }
             }
         }
@@ -588,8 +592,8 @@ class NCMSource internal constructor(
                     offset += page.size
                 }
                 is ApiResult.Error -> {
-                    if (result.isRateLimit()) throw apiErrorToException(result)
-                    logger.warn("NCM getDjChannelPrograms failed for {}: {}", channelId, result.message)
+                    if (result.isRateLimit()) throw apiErrorToException("getDjChannelPrograms(channelId=$channelId)", result)
+                    logger.warn("{}", formatApiError("getDjChannelPrograms(channelId=$channelId)", result))
                     return emptyList()
                 }
             }
@@ -631,17 +635,34 @@ class NCMSource internal constructor(
         }
     }
 
-    private fun apiErrorToException(error: ApiResult.Error): SourceException = when (error) {
-        is ApiResult.Error.Transport -> when (error.cause) {
-            is HttpTimeoutException, is InterruptedIOException -> SourceTimeoutException(error.cause)
-            is UnknownHostException, is ConnectException, is SocketException, is SSLException -> SourceNetworkException(error.cause)
-            else -> SourceNetworkException(error.cause)
-        }
-        is ApiResult.Error.Parse -> SourceException(LocalizedText.key("error.moemusic.ncmlite.bad_response"), error.cause)
-        is ApiResult.Error.Business -> when {
-            error.code in AUTH_ERROR_CODES -> SourceAuthException()
-            error.isRateLimit() -> SourceRateLimitException()
-            else -> SourceException(LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code))
+    private class NcmUpstreamException(
+        message: String,
+        cause: Throwable? = null,
+    ) : RuntimeException(message, cause)
+
+    private fun formatApiError(action: String, error: ApiResult.Error): String = when (error) {
+        is ApiResult.Error.Business ->
+            "NCM $action failed: business code=${error.code}, message='${error.message}'"
+        is ApiResult.Error.Transport ->
+            "NCM $action failed: transport ${error.cause.javaClass.simpleName}: ${error.cause.message ?: error.message}"
+        is ApiResult.Error.Parse ->
+            "NCM $action failed: parse error (${error.message})"
+    }
+
+    private fun apiErrorToException(action: String, error: ApiResult.Error): SourceException {
+        val detail = formatApiError(action, error)
+        return when (error) {
+            is ApiResult.Error.Transport -> when (error.cause) {
+                is HttpTimeoutException, is InterruptedIOException -> SourceTimeoutException(NcmUpstreamException(detail, error.cause))
+                is UnknownHostException, is ConnectException, is SocketException, is SSLException -> SourceNetworkException(NcmUpstreamException(detail, error.cause))
+                else -> SourceNetworkException(NcmUpstreamException(detail, error.cause))
+            }
+            is ApiResult.Error.Parse -> SourceException(LocalizedText.key("error.moemusic.ncmlite.bad_response"), NcmUpstreamException(detail, error.cause))
+            is ApiResult.Error.Business -> when {
+                error.code in AUTH_ERROR_CODES -> SourceAuthException(NcmUpstreamException(detail))
+                error.isRateLimit() -> SourceRateLimitException(NcmUpstreamException(detail))
+                else -> SourceException(LocalizedText.key("error.moemusic.ncmlite.request_failed", error.code), NcmUpstreamException(detail))
+            }
         }
     }
 

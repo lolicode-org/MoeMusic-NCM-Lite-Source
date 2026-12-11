@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import org.lolicode.moemusic.api.IdentifierResolutionResult
 import org.lolicode.moemusic.api.LocalizedText
 import org.lolicode.moemusic.api.SourceFormatException
+import org.lolicode.moemusic.api.SourceRateLimitException
 import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.model.SearchQuery
 import org.lolicode.moemusic.api.model.TrackInfo
@@ -24,6 +25,7 @@ import org.lolicode.ncmapilitekt.model.SongUrl
 import org.lolicode.ncmapilitekt.model.UserInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -302,6 +304,13 @@ class NCMSourceTest {
         gateway.searchSongsHandler = { _, _, _ -> ApiResult.Error.Business(405, "frequent action") }
         val searchRes = assertIs<UserResult.Error>(testSource.search(SearchQuery("test"), null))
         assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), searchRes.message)
+
+        gateway.songUrlHandler = { _, _ -> ApiResult.Error.Business(-460, "cheating") }
+        val resolveErr = assertFailsWith<SourceRateLimitException> {
+            testSource.resolve(TrackInfo("song:123", "Test", listOf("A").toArtistInfos(), 60_000L), null)
+        }
+        val causeMsg = resolveErr.cause?.message.orEmpty()
+        assertTrue(causeMsg.contains("-460") && causeMsg.contains("cheating"), "expected diagnostic cause, got: $causeMsg")
     }
 
     private class FakeGateway : NCMGateway {
