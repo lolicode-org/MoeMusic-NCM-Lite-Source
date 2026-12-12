@@ -521,7 +521,10 @@ class NCMSource internal constructor(
         }
 
     private suspend fun enrichLyrics(gateway: NCMGateway, songId: String, track: TrackInfo): UserResult<TrackInfo> {
-        return when (val result = callUpstream("get song lyric", gateway::getSongLyric, songId)) {
+        // Lyrics are optional non-critical data: skip upstream retries so failures (including
+        // sporadic -460 risk control or transient network hiccups) degrade immediately without
+        // stalling track submission or playback.
+        return when (val result = gateway.getSongLyric(songId)) {
             is ApiResult.Success -> UserResult.Success(
                 track.copy {
                     lyricLrc = result.data.lrc?.lyric?.takeIf { it.isNotBlank() }
@@ -531,8 +534,6 @@ class NCMSource internal constructor(
                 }
             )
             is ApiResult.Error -> {
-                // Lyrics are optional: log the exact upstream error (including rate-limit / risk-control
-                // codes such as -460) and degrade gracefully instead of failing submission or playback.
                 logger.warn("{}", formatApiError("getSongLyric(songId=$songId)", result))
                 UserResult.Success(track.copy { lyricsFetched = true })
             }
@@ -645,14 +646,17 @@ class NCMSource internal constructor(
         cause: Throwable? = null,
     ) : RuntimeException(message, cause)
 
-    private fun formatApiError(action: String, error: ApiResult.Error): String = when (error) {
+    private fun formatApiErrorDetail(error: ApiResult.Error): String = when (error) {
         is ApiResult.Error.Business ->
-            "NCM $action failed: business code=${error.code}, message='${error.message}'"
+            "business code=${error.code}, message='${error.message}'"
         is ApiResult.Error.Transport ->
-            "NCM $action failed: transport ${error.cause.javaClass.simpleName}: ${error.cause.message ?: error.message}"
+            "transport ${error.cause.javaClass.simpleName}: ${error.cause.message ?: error.message}"
         is ApiResult.Error.Parse ->
-            "NCM $action failed: parse error (${error.message})"
+            "parse error (${error.message})"
     }
+
+    private fun formatApiError(action: String, error: ApiResult.Error): String =
+        "NCM $action failed: ${formatApiErrorDetail(error)}"
 
     private fun apiErrorToException(action: String, error: ApiResult.Error): SourceException {
         val detail = formatApiError(action, error)
@@ -716,7 +720,7 @@ class NCMSource internal constructor(
                             action,
                             transientRetries,
                             UPSTREAM_RETRY_ATTEMPTS,
-                            formatApiError(action, result),
+                            formatApiErrorDetail(result),
                         )
                         delay((UPSTREAM_RETRY_DELAY_MS * transientRetries).milliseconds)
                     }

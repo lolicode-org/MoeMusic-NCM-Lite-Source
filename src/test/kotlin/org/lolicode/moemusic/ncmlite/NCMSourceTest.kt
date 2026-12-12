@@ -289,16 +289,32 @@ class NCMSourceTest {
     }
 
     @Test
-    fun `getTrackInfo degrades gracefully on lyric failures including rate limits`() = runBlocking {
+    fun `getTrackInfo degrades gracefully without retrying on lyric failures including rate limits`() = runBlocking {
         val gateway = FakeGateway()
         gateway.songDetailHandler = { ids -> ApiResult.Success(ids.map { Song(id = it, name = "Song $it", duration = 120_000L) }) }
         val testSource = NCMSource(gateway)
 
-        gateway.songLyricHandler = { ApiResult.Error.Business(-460, "cheating") }
+        var lyricCalls = 0
+        gateway.songLyricHandler = {
+            lyricCalls += 1
+            ApiResult.Error.Business(-460, "cheating")
+        }
         val rateLimited = assertIs<UserResult.Success<TrackInfo?>>(testSource.getTrackInfo("song:123"))
         assertEquals("song:123", rateLimited.value?.id)
         assertNull(rateLimited.value?.lyricLrc)
         assertTrue(rateLimited.value?.lyricsFetched == true)
+        assertEquals(1, lyricCalls, "optional lyric fetch must not retry on -460 risk control")
+
+        lyricCalls = 0
+        gateway.songLyricHandler = {
+            lyricCalls += 1
+            ApiResult.Error.Business(503, "service unavailable")
+        }
+        val transient = assertIs<UserResult.Success<TrackInfo?>>(testSource.getTrackInfo("song:123"))
+        assertEquals("song:123", transient.value?.id)
+        assertNull(transient.value?.lyricLrc)
+        assertTrue(transient.value?.lyricsFetched == true)
+        assertEquals(1, lyricCalls, "optional lyric fetch must not retry on transient 5xx")
 
         gateway.songLyricHandler = { ApiResult.Error.Business(404, "not found") }
         val fallback = assertIs<UserResult.Success<TrackInfo?>>(testSource.getTrackInfo("song:123"))
@@ -328,7 +344,7 @@ class NCMSourceTest {
     @Test
     fun `resolveIdentifier returns Blocked rate_limit for PlaylistResult and DjChannelResult`() = runBlocking {
         val gateway = FakeGateway()
-        val testSource = NCMSource(gateway)
+        val testSource = NCMSource(gateway).apply { riskControlRetryDelayMs = 0L }
 
         gateway.resolveUrlHandler = {
             ApiResult.Success(
