@@ -230,14 +230,20 @@ class NCMSource internal constructor(
     @Volatile
     private var state: RuntimeState = RuntimeState(gateway, config)
 
+    @Volatile
+    internal var riskControlRetryDelayMs: Long = RISK_CONTROL_RETRY_DELAY_MS
+
     companion object {
         const val SOURCE_ID = "ncmlite"
         private const val SEARCH_LIMIT = 20
         private const val SONG_DETAIL_BATCH_SIZE = 500
         private const val UPSTREAM_RETRY_ATTEMPTS = 3
         private const val UPSTREAM_RETRY_DELAY_MS = 250L
-        // 429: HTTP Too Many Requests; 405: Netease frequent-action throttle; -460/-462: anti-bot / risk control
-        private val RATE_LIMIT_CODES = setOf(429, 405, -460, -462)
+        private const val RISK_CONTROL_RETRY_DELAY_MS = 500L
+        // ±460/±462: sporadic Netease anti-bot / risk control; retried once inside the plugin before surfacing.
+        private val RISK_CONTROL_CODES = setOf(-460, 460, -462, 462)
+        // 429: HTTP Too Many Requests; 405: Netease frequent-action throttle; ±460/±462: anti-bot / risk control
+        private val RATE_LIMIT_CODES = setOf(429, 405) + RISK_CONTROL_CODES
         private val AUTH_ERROR_CODES = setOf(301, 302, 401, 403)
         private val logger = LoggerFactory.getLogger(NCMSource::class.java)
 
@@ -665,6 +671,9 @@ class NCMSource internal constructor(
         }
     }
 
+    private fun ApiResult.Error.isRiskControl(): Boolean =
+        this is ApiResult.Error.Business && code in RISK_CONTROL_CODES
+
     private fun ApiResult.Error.isRetryable(): Boolean = when (this) {
         is ApiResult.Error.Transport -> when (cause) {
             is HttpTimeoutException, is InterruptedIOException, is UnknownHostException,
@@ -675,54 +684,61 @@ class NCMSource internal constructor(
         is ApiResult.Error.Business -> code in 500..599
     }
 
+    private suspend fun <T> executeUpstream(
+        action: String,
+        invoke: suspend () -> ApiResult<T>,
+    ): ApiResult<T> {
+        var transientRetries = 0
+        var riskControlRetried = false
+        while (true) {
+            when (val result = invoke()) {
+                is ApiResult.Success -> return result
+                is ApiResult.Error -> when {
+                    result.isRiskControl() && !riskControlRetried -> {
+                        riskControlRetried = true
+                        val retryDelayMs = riskControlRetryDelayMs.coerceAtLeast(0L)
+                        logger.warn(
+                            "NCM {} hit risk control (code={}, message='{}'); retrying once in {}ms",
+                            action,
+                            result.code,
+                            result.message,
+                            retryDelayMs,
+                        )
+                        if (retryDelayMs > 0L) {
+                            delay(retryDelayMs.milliseconds)
+                        }
+                    }
+
+                    result.isRetryable() && transientRetries < UPSTREAM_RETRY_ATTEMPTS - 1 -> {
+                        transientRetries += 1
+                        logger.warn(
+                            "NCM {} transient failure on attempt {}/{}: {}",
+                            action,
+                            transientRetries,
+                            UPSTREAM_RETRY_ATTEMPTS,
+                            formatApiError(action, result),
+                        )
+                        delay((UPSTREAM_RETRY_DELAY_MS * transientRetries).milliseconds)
+                    }
+
+                    else -> return result
+                }
+            }
+        }
+    }
+
     private suspend fun <A, T> callUpstream(
         action: String,
         call: suspend (A) -> ApiResult<T>,
         arg: A,
-    ): ApiResult<T> {
-        repeat(UPSTREAM_RETRY_ATTEMPTS - 1) { attempt ->
-            when (val result = call(arg)) {
-                is ApiResult.Success -> return result
-                is ApiResult.Error -> {
-                    if (!result.isRetryable()) return result
-                    logger.warn(
-                        "NCM {} transient failure on attempt {}/{}: {}",
-                        action,
-                        attempt + 1,
-                        UPSTREAM_RETRY_ATTEMPTS,
-                        result.message,
-                    )
-                    delay((UPSTREAM_RETRY_DELAY_MS * (attempt + 1)).milliseconds)
-                }
-            }
-        }
-        return call(arg)
-    }
+    ): ApiResult<T> = executeUpstream(action) { call(arg) }
 
     private suspend fun <A, B, T> callUpstream(
         action: String,
         call: suspend (A, B) -> ApiResult<T>,
         arg1: A,
         arg2: B,
-    ): ApiResult<T> {
-        repeat(UPSTREAM_RETRY_ATTEMPTS - 1) { attempt ->
-            when (val result = call(arg1, arg2)) {
-                is ApiResult.Success -> return result
-                is ApiResult.Error -> {
-                    if (!result.isRetryable()) return result
-                    logger.warn(
-                        "NCM {} transient failure on attempt {}/{}: {}",
-                        action,
-                        attempt + 1,
-                        UPSTREAM_RETRY_ATTEMPTS,
-                        result.message,
-                    )
-                    delay((UPSTREAM_RETRY_DELAY_MS * (attempt + 1)).milliseconds)
-                }
-            }
-        }
-        return call(arg1, arg2)
-    }
+    ): ApiResult<T> = executeUpstream(action) { call(arg1, arg2) }
 
     private suspend fun <A, B, C, T> callUpstream(
         action: String,
@@ -730,24 +746,6 @@ class NCMSource internal constructor(
         arg1: A,
         arg2: B,
         arg3: C,
-    ): ApiResult<T> {
-        repeat(UPSTREAM_RETRY_ATTEMPTS - 1) { attempt ->
-            when (val result = call(arg1, arg2, arg3)) {
-                is ApiResult.Success -> return result
-                is ApiResult.Error -> {
-                    if (!result.isRetryable()) return result
-                    logger.warn(
-                        "NCM {} transient failure on attempt {}/{}: {}",
-                        action,
-                        attempt + 1,
-                        UPSTREAM_RETRY_ATTEMPTS,
-                        result.message,
-                    )
-                    delay((UPSTREAM_RETRY_DELAY_MS * (attempt + 1)).milliseconds)
-                }
-            }
-        }
-        return call(arg1, arg2, arg3)
-    }
+    ): ApiResult<T> = executeUpstream(action) { call(arg1, arg2, arg3) }
 
 }

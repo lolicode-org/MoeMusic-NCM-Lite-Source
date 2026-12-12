@@ -200,10 +200,60 @@ class NCMSourceTest {
     fun `classifies NCM rate limit business codes`() {
         with(source) {
             assertTrue(ApiResult.Error.Business(429, "too many").isRateLimit())
+            assertTrue(ApiResult.Error.Business(405, "frequent action").isRateLimit())
             assertTrue(ApiResult.Error.Business(-460, "cheating").isRateLimit())
+            assertTrue(ApiResult.Error.Business(460, "cheating").isRateLimit())
             assertTrue(ApiResult.Error.Business(-462, "risk").isRateLimit())
+            assertTrue(ApiResult.Error.Business(462, "risk").isRateLimit())
             assertFalse(ApiResult.Error.Business(500, "server").isRateLimit())
             assertFalse(ApiResult.Error.Business(403, "auth").isRateLimit())
+        }
+    }
+
+    @Test
+    fun `retries risk control codes plus or minus 460 and 462 once while never retrying 429 or 405`() = runBlocking {
+        val track = TrackInfo("song:123", "Test", listOf("A").toArtistInfos(), 60_000L)
+
+        for (code in listOf(-460, 460, -462, 462)) {
+            val gateway = FakeGateway()
+            val testSource = NCMSource(gateway).apply { riskControlRetryDelayMs = 0L }
+            var calls = 0
+            gateway.songUrlHandler = { _, _ ->
+                calls += 1
+                if (calls == 1) {
+                    ApiResult.Error.Business(code, "risk-$code")
+                } else {
+                    ApiResult.Success(listOf(SongUrl(id = "123", url = "https://cdn.example/123.mp3")))
+                }
+            }
+            val recovered = testSource.resolve(track, null)
+            assertEquals("https://cdn.example/123.mp3", recovered.playback.url)
+            assertEquals(2, calls, "code $code should retry once and recover")
+
+            var persistentCalls = 0
+            gateway.songUrlHandler = { _, _ ->
+                persistentCalls += 1
+                ApiResult.Error.Business(code, "risk-$code")
+            }
+            val err = assertFailsWith<SourceRateLimitException> {
+                testSource.resolve(track, null)
+            }
+            assertEquals(2, persistentCalls, "persistent code $code must retry at most once (2 total attempts)")
+            assertTrue(err.cause?.message.orEmpty().contains("code=$code"), "got: ${err.cause?.message}")
+        }
+
+        for (code in listOf(429, 405)) {
+            val gateway = FakeGateway()
+            val testSource = NCMSource(gateway).apply { riskControlRetryDelayMs = 0L }
+            var calls = 0
+            gateway.songUrlHandler = { _, _ ->
+                calls += 1
+                ApiResult.Error.Business(code, "throttle-$code")
+            }
+            assertFailsWith<SourceRateLimitException> {
+                testSource.resolve(track, null)
+            }
+            assertEquals(1, calls, "frequency throttle code $code must not be retried")
         }
     }
 
